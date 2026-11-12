@@ -18,12 +18,14 @@
  * before the unlock. ZMK's last advertising request is replayed on unlock.
  *
  * Before any System OFF, the key matrix columns are driven explicitly. The
- * columns sit behind a 595 shift register on SPI, and ZMK suspends SPI before
- * it sets up the wake source, so otherwise they keep whatever the last scan
- * left. Mid-scan (keys held, e.g. in a bag) that is "all inactive", and no key
- * can wake the keyboard until a power-on reset. The rows' wake sense is set
- * at the last moment too, since a held key leaves the matrix polling with its
- * row interrupts off.
+ * columns sit behind a 595 shift register on SPI. ZMK suspends the SPI bus
+ * before it sets up the wake source, and the matrix keeps writing the 595
+ * after that: each write still pulses chip select, which latches whatever the
+ * shift register holds, while clock and data float in their sleep state. The
+ * columns then end up in a state no one chose, e.g. shifted by one so that G
+ * wakes instead of F, or all inactive so that nothing wakes until a power-on
+ * reset. So the SPI bus is kept up until System OFF, both key scanners are
+ * stopped, and only then are the columns and the rows' wake sense set.
  *
  * All hooks are linker wraps (see CMakeLists.txt): ZMK raises no event before
  * soft off or advertising, and our event listeners run after the keymap's, too
@@ -35,6 +37,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/pm/device.h>
 #include <zephyr/sys/poweroff.h>
 #include <hal/nrf_gpio.h>
 #include <hal/nrf_power.h>
@@ -137,8 +140,7 @@ static const gpio_port_pins_t wake_col = BIT(DT_GPIO_PIN(WAKE_NODE, col_gpios));
 static const uint32_t rows[] = {DT_FOREACH_PROP_ELEM(KSCAN_NODE, row_gpios, ROW_PSEL)};
 static const uint32_t wake_row = NRF_DT_GPIOS_TO_PSEL(WAKE_NODE, row_gpios);
 
-// Drive the given columns active and the rest inactive. Must run while SPI is
-// still up, i.e. before ZMK suspends devices.
+// Drive the given columns active and the rest inactive. Needs the SPI bus up.
 static void drive_columns(gpio_port_pins_t active) {
     int err = gpio_port_set_masked_raw(shifter, col_mask, col_mask & ~active);
     if (err < 0) {
@@ -146,10 +148,14 @@ static void drive_columns(gpio_port_pins_t active) {
     }
 }
 
+// Keep the bus to the 595 up until System OFF, so every write to it is real.
+// A locked device is skipped by ZMK's suspend loops. Never undone: the next
+// step is System OFF, which ends in a reset.
+static void keep_spi_up(void) { pm_device_state_lock(DEVICE_DT_GET(DT_BUS(DT_NODELABEL(shifter)))); }
+
 int __wrap_zmk_pm_soft_off(void) {
     nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, LOCK_MAGIC);
-    // Only F wakes from KBD Lock (see wakeup_scan in common.overlay).
-    drive_columns(wake_col);
+    keep_spi_up();
     int err = __real_zmk_pm_soft_off();
     if (err < 0) {
         nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, 0);
@@ -290,8 +296,7 @@ static int activity_state_listener(const zmk_event_t *eh) {
         return ZMK_EV_EVENT_BUBBLE;
     }
 
-    // Idle sleep wakes on any key: all columns active (rows: see below).
-    drive_columns(col_mask);
+    keep_spi_up();
     return ZMK_EV_EVENT_BUBBLE;
 }
 
@@ -300,11 +305,35 @@ ZMK_SUBSCRIPTION(klink_lock_guard, zmk_activity_state_changed);
 
 FUNC_NORETURN void __real_sys_poweroff(void);
 
-// Last step of both KBD Lock and idle sleep. With interrupts off nothing can
-// undo this; a key already held makes System OFF wake straight back up.
+static const struct gpio_dt_spec leds[] = {
+    GPIO_DT_SPEC_GET(DT_ALIAS(indicator_r), gpios),
+    GPIO_DT_SPEC_GET(DT_ALIAS(indicator_g), gpios),
+    GPIO_DT_SPEC_GET(DT_ALIAS(indicator_b), gpios),
+};
+
+// Last step of both KBD Lock and idle sleep.
 FUNC_NORETURN void __wrap_sys_poweroff(void) {
+    bool locked = nrf_power_gpregret_get(NRF_POWER, LOCK_GPREGRET) == LOCK_MAGIC;
+
+    // Stop both scanners so nothing writes the 595 after us. A suspended
+    // matrix doesn't touch the columns (the 595 can't disconnect a pin).
+    pm_device_action_run(DEVICE_DT_GET(KSCAN_NODE), PM_DEVICE_ACTION_SUSPEND);
+    pm_device_action_run(DEVICE_DT_GET(WAKE_NODE), PM_DEVICE_ACTION_SUSPEND);
+
+    // Only F wakes from KBD Lock (see wakeup_scan in common.overlay), any key
+    // from idle sleep. SPI is still up (see keep_spi_up).
+    drive_columns(locked ? wake_col : col_mask);
+
+    // With interrupts off nothing can undo this; a key already held makes
+    // System OFF wake straight back up.
     (void)irq_lock();
-    if (nrf_power_gpregret_get(NRF_POWER, LOCK_GPREGRET) == LOCK_MAGIC) {
+
+    // System OFF keeps GPIO outputs, so a lit indicator would stay lit.
+    for (size_t i = 0; i < ARRAY_SIZE(leds); i++) {
+        gpio_pin_set_dt(&leds[i], 0);
+    }
+
+    if (locked) {
         nrf_gpio_cfg_sense_input(wake_row, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
     } else {
         for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
