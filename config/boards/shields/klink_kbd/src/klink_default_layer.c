@@ -9,18 +9,26 @@
  * ZMK's own default layer is fixed at layer 0, so N is a normal layer kept
  * active on top of it: momentary layers still work, but only the ones placed
  * above N in the layer list (ZMK resolves keys from the highest active layer
- * down). N stays on like layer 0 does: when anything else turns it off (&to,
- * &tog, the release of &mo N), it is turned back on. &df 0 goes back to plain
- * layer 0.
+ * down to layer 0, and ignores layers listed below layer 0). N must therefore
+ * be listed above layer 0; a press of &df with a layer that isn't is ignored.
+ * N stays on like layer 0 does: when anything else turns it off (&to, &tog,
+ * the release of &mo N), it is turned back on at once, before the next key
+ * event. &df 0 goes back to plain layer 0.
  *
- * N is saved at once with settings_save_one(), not through ZMK's 60 s settings
+ * N is saved at once with settings_save_one(), not through ZMK's settings
  * debounce, so a KBD Lock or sleep right after the press can't lose it. A press
  * that doesn't change the stored value doesn't write flash. On boot N is
- * restored after settings load; a layer that no longer exists (e.g. removed in
- * ZMK Studio) falls back to 0.
+ * restored after settings load.
  *
  * The parameter is a layer ID, the same as &to and &tog, so ZMK Studio shows a
- * layer picker and reordering layers doesn't change which layer is meant.
+ * layer picker and reordering layers doesn't change which layer is meant. ZMK
+ * reuses the ID of a removed layer for the next added one, and Studio's
+ * "restore stock settings" can give an ID back to a different layer, so a
+ * saved ID must not outlive its layer:
+ * - Studio's settings reset clears the saved layer and turns it off.
+ * - After any Studio change (remove, move, ...) and at boot, a layer that no
+ *   longer exists or is no longer listed above layer 0 is turned off and the
+ *   saved value is set back to 0.
  */
 
 #define DT_DRV_COMPAT zmk_behavior_klink_default_layer
@@ -36,32 +44,52 @@
 #include <zmk/events/layer_state_changed.h>
 #include <zmk/keymap.h>
 
+#if IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
+#include <zmk/studio/rpc.h>
+#endif
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 
 #define SETTINGS_SUBTREE "klink"
 #define SETTINGS_NAME "default_layer"
+#define SETTINGS_KEY SETTINGS_SUBTREE "/" SETTINGS_NAME
 
-// Only touched from the system work queue (behaviors, the restore and the
-// reassert work), apart from the settings load in main() before that starts.
+// Changed only on the system work queue (behaviors and the work items below),
+// apart from the settings load in main() before any of that runs.
 static zmk_keymap_layer_id_t default_layer; // ZMK's default layer (0) = nothing extra
 static zmk_keymap_layer_id_t stored_layer;  // value in flash; absent counts as 0
 
 static bool is_base(zmk_keymap_layer_id_t layer) { return layer == zmk_keymap_layer_default(); }
 
-// A layer ID is valid if the keymap currently has a layer with that ID. With
-// ZMK Studio, IDs of removed or not yet added layers have no index.
-static bool layer_exists(zmk_keymap_layer_id_t layer) {
+// Current position of a layer ID in the layer list, or -1 if the keymap has no
+// layer with that ID (with ZMK Studio: removed or not yet added).
+static int layer_index(zmk_keymap_layer_id_t layer) {
     if (layer >= ZMK_KEYMAP_LAYERS_LEN) {
-        return false;
+        return -1;
     }
     for (zmk_keymap_layer_index_t i = 0; i < ZMK_KEYMAP_LAYERS_LEN; i++) {
         if (zmk_keymap_layer_index_to_id(i) == layer) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return -1;
+}
+
+// Why a layer can't be the default layer, or NULL if it can. ZMK only looks at
+// layers listed above its default layer, so one at or below it would be active
+// but never used.
+static const char *unusable_reason(zmk_keymap_layer_id_t layer) {
+    int index = layer_index(layer);
+
+    if (index < 0) {
+        return "doesn't exist";
+    }
+    if (index <= layer_index(zmk_keymap_layer_default())) {
+        return "isn't listed above layer 0";
+    }
+    return NULL;
 }
 
 static void apply(zmk_keymap_layer_id_t layer) {
@@ -79,34 +107,44 @@ static void apply(zmk_keymap_layer_id_t layer) {
 }
 
 #if IS_ENABLED(CONFIG_SETTINGS)
-static void save(zmk_keymap_layer_id_t layer) {
+static int persist(zmk_keymap_layer_id_t layer) {
     if (layer == stored_layer) {
-        return;
+        return 0;
     }
-    int err = settings_save_one(SETTINGS_SUBTREE "/" SETTINGS_NAME, &layer, sizeof(layer));
+    // Layer 0 is stored as no value, the same as a keyboard that never had one.
+    int err = is_base(layer) ? settings_delete(SETTINGS_KEY)
+                             : settings_save_one(SETTINGS_KEY, &layer, sizeof(layer));
     if (err < 0) {
         // The layer is still applied, it just won't survive a reset.
         LOG_ERR("Default layer: failed to save layer %d (%d)", layer, err);
-        return;
+        return err;
     }
     stored_layer = layer;
+    return 0;
 }
 #else
-static void save(zmk_keymap_layer_id_t layer) {}
+static int persist(zmk_keymap_layer_id_t layer) { return 0; }
 #endif
+
+static void select_layer(zmk_keymap_layer_id_t layer) {
+    apply(layer);
+    persist(layer);
+}
 
 static int df_binding_pressed(struct zmk_behavior_binding *binding,
                               struct zmk_behavior_binding_event event) {
     zmk_keymap_layer_id_t layer = binding->param1;
 
-    if (!is_base(layer) && !layer_exists(layer)) {
-        LOG_WRN("Default layer: layer %d doesn't exist", layer);
-        return -EINVAL;
+    if (!is_base(layer)) {
+        const char *reason = unusable_reason(layer);
+        if (reason != NULL) {
+            LOG_WRN("Default layer: ignoring layer %d, it %s", layer, reason);
+            return ZMK_BEHAVIOR_OPAQUE;
+        }
     }
 
     LOG_INF("Default layer: %d", layer);
-    apply(layer);
-    save(layer);
+    select_layer(layer);
     return ZMK_BEHAVIOR_OPAQUE;
 }
 
@@ -147,40 +185,61 @@ static const struct behavior_driver_api df_driver_api = {
 BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
                         &df_driver_api);
 
-// Keep the default layer on. Deferred to the work queue so the rest of the
-// listeners see the turn-off event before the turn-on event, in order.
-static void reassert_work_cb(struct k_work *work) {
-    if (!is_base(default_layer) && !zmk_keymap_layer_active(default_layer)) {
-        LOG_DBG("Default layer: turning layer %d back on", default_layer);
-        zmk_keymap_layer_activate(default_layer);
-    }
-}
-
-static K_WORK_DEFINE(reassert_work, reassert_work_cb);
+// Keep the default layer on. This runs synchronously inside the layer change
+// that turned it off, so the next key event in the same batch (several are
+// processed in one work item) already sees it on again. The turn-on raises a
+// nested event, hence the guard. Of the other listeners in this firmware, only
+// conditional layers listens, and it reads the current layer state rather
+// than the event, so the nesting doesn't confuse it.
+static bool reasserting;
 
 static int layer_state_listener(const zmk_event_t *eh) {
     const struct zmk_layer_state_changed *ev = as_zmk_layer_state_changed(eh);
 
-    if (ev != NULL && !ev->state && ev->layer == default_layer && !is_base(default_layer)) {
-        k_work_submit(&reassert_work);
+    if (ev == NULL || ev->state || reasserting || ev->layer != default_layer ||
+        is_base(default_layer)) {
+        return ZMK_EV_EVENT_BUBBLE;
     }
+
+    LOG_DBG("Default layer: turning layer %d back on", default_layer);
+    reasserting = true;
+    zmk_keymap_layer_activate(default_layer);
+    reasserting = false;
     return ZMK_EV_EVENT_BUBBLE;
 }
 
 ZMK_LISTENER(klink_default_layer, layer_state_listener);
 ZMK_SUBSCRIPTION(klink_default_layer, zmk_layer_state_changed);
 
+// Drop a selection whose layer is gone or no longer listed above layer 0, also
+// from flash: ZMK reuses removed IDs, so the saved ID could later point at a
+// new layer.
+static void drop_if_unusable(void) {
+    if (is_base(default_layer)) {
+        return;
+    }
+    const char *reason = unusable_reason(default_layer);
+    if (reason != NULL) {
+        LOG_WRN("Default layer: layer %d %s, using layer 0", default_layer, reason);
+        select_layer(zmk_keymap_layer_default());
+    }
+}
+
 #if IS_ENABLED(CONFIG_SETTINGS)
 
 static void restore_work_cb(struct k_work *work) {
     zmk_keymap_layer_id_t layer = stored_layer;
 
-    if (!is_base(layer) && !layer_exists(layer)) {
-        LOG_WRN("Default layer: saved layer %d doesn't exist, using layer 0", layer);
-        layer = zmk_keymap_layer_default();
+    if (!is_base(layer)) {
+        const char *reason = unusable_reason(layer);
+        if (reason != NULL) {
+            // Saved as 0 too, see drop_if_unusable.
+            LOG_WRN("Default layer: saved layer %d %s, using layer 0", layer, reason);
+            layer = zmk_keymap_layer_default();
+        }
     }
     LOG_INF("Default layer: restored %d", layer);
-    apply(layer);
+    select_layer(layer);
 }
 
 static K_WORK_DEFINE(restore_work, restore_work_cb);
@@ -218,5 +277,60 @@ SETTINGS_STATIC_HANDLER_DEFINE(klink_default_layer, SETTINGS_SUBTREE, NULL, df_s
                                df_settings_commit, NULL);
 
 #endif // IS_ENABLED(CONFIG_SETTINGS)
+
+#if IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
+
+// Studio RPCs run on their own thread; layer state and flash are changed on
+// the system work queue like everywhere else in this file.
+
+static void validate_work_cb(struct k_work *work) { drop_if_unusable(); }
+
+static K_WORK_DEFINE(validate_work, validate_work_cb);
+
+// ZMK raises no event when Studio removes or moves a layer, but every keymap
+// change made through Studio raises an RPC notification. Check again after
+// each one.
+static int studio_notification_listener(const zmk_event_t *eh) {
+    k_work_submit(&validate_work);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(klink_default_layer_studio, studio_notification_listener);
+ZMK_SUBSCRIPTION(klink_default_layer_studio, zmk_studio_rpc_notification);
+
+#define RESET_TIMEOUT K_SECONDS(2)
+
+static K_SEM_DEFINE(reset_done, 0, 1);
+static int reset_result;
+
+static void reset_work_cb(struct k_work *work) {
+    apply(zmk_keymap_layer_default());
+    reset_result = settings_delete(SETTINGS_KEY);
+    if (reset_result == 0) {
+        stored_layer = zmk_keymap_layer_default();
+    }
+    k_sem_give(&reset_done);
+}
+
+static K_WORK_DEFINE(reset_work, reset_work_cb);
+
+// Studio's "restore stock settings": the stock keymap may give the saved ID to
+// another layer (or none), so forget the selection.
+static int df_studio_settings_reset(void) {
+    k_sem_reset(&reset_done);
+    k_work_submit(&reset_work);
+    if (k_sem_take(&reset_done, RESET_TIMEOUT) != 0) {
+        LOG_ERR("Default layer: timed out clearing the saved layer");
+        return -ETIMEDOUT;
+    }
+    if (reset_result < 0) {
+        LOG_ERR("Default layer: failed to clear the saved layer (%d)", reset_result);
+    }
+    return reset_result;
+}
+
+ZMK_RPC_SUBSYSTEM_SETTINGS_RESET(klink_default_layer, df_studio_settings_reset);
+
+#endif // IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
 
 #endif // DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)

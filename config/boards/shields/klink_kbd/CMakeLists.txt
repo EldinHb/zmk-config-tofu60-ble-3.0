@@ -6,6 +6,12 @@ zephyr_library_sources(src/klink_indicator.c)
 
 # Default layer behavior (&df), see src/klink_default_layer.c
 zephyr_library_sources(src/klink_default_layer.c)
+if(CONFIG_ZMK_STUDIO_RPC)
+  # Its Studio settings reset hook needs zmk/studio/rpc.h, which includes the
+  # Studio protobuf headers ZMK generates into the build root for its app target.
+  zephyr_library_include_directories(${CMAKE_BINARY_DIR})
+  add_dependencies(${ZEPHYR_CURRENT_LIBRARY} app)
+endif()
 
 # KBD Lock guard, see src/klink_lock_guard.c
 zephyr_library_sources(src/klink_lock_guard.c)
