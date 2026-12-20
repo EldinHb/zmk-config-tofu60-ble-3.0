@@ -15,5 +15,4 @@ zephyr_ld_options(
   -Wl,--wrap=bt_le_adv_start
   -Wl,--wrap=bt_le_adv_stop
   -Wl,--wrap=sys_poweroff
-  -Wl,--wrap=k_work_reschedule
 )
