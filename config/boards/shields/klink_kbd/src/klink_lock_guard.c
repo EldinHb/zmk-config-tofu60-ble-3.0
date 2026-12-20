@@ -27,7 +27,15 @@
  * reset. So the SPI bus is kept up until System OFF, both key scanners are
  * stopped, and only then are the columns and the rows' wake sense set.
  *
- * All hooks are linker wraps (see CMakeLists.txt): ZMK raises no event before
+ * Settings that ZMK saves with a delay are written before any System OFF.
+ * ZMK debounces the saves of the BLE profile and the USB/BLE output by
+ * CONFIG_ZMK_SETTINGS_SAVE_DEBOUNCE (60 s), and Zephyr the GATT CCC store by
+ * CONFIG_BT_SETTINGS_DELAYED_STORE_MS. ZMK's soft off doesn't run that pending
+ * work, so a KBD Lock within the delay lost the change. The work items are
+ * static in ZMK, so k_work_reschedule is wrapped to note every item scheduled
+ * with one of those delays (in this firmware no other work uses them), and the
+ * pending ones are run before soft off and idle sleep.
+ *
  * soft off or advertising, and our event listeners run after the keymap's, too
  * late to swallow a key press.
  */
@@ -38,6 +46,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/pm/device.h>
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/poweroff.h>
 #include <hal/nrf_gpio.h>
 #include <hal/nrf_power.h>
@@ -69,6 +78,7 @@ static const struct matrix_key unlock_keys[] = {{2, 4}, {2, 7}};
 static const struct matrix_key wake_key = {2, 4};
 
 static bool guarding;
+static void flush_delayed_saves(void);
 static bool relock_pending;
 static uint64_t held;       // positions currently held
 static uint64_t swallowed;  // positions whose press was swallowed, until released
@@ -78,6 +88,72 @@ int __real_raise_zmk_position_state_changed(struct zmk_position_state_changed ev
 int __real_bt_le_adv_start(const struct bt_le_adv_param *param, const struct bt_data *ad,
                            size_t ad_len, const struct bt_data *sd, size_t sd_len);
 int __real_bt_le_adv_stop(void);
+int __real_k_work_reschedule(struct k_work_delayable *dwork, k_timeout_t delay);
+
+// Delayed settings saves seen so far, see flush_delayed_saves().
+#define MAX_DELAYED_SAVES 8
+#define FLUSH_WAIT_MS 500
+
+static struct k_spinlock saves_lock;
+static struct k_work_delayable *delayed_saves[MAX_DELAYED_SAVES];
+static size_t delayed_saves_len;
+
+static bool is_save_delay(k_timeout_t delay) {
+    if (delay.ticks == K_MSEC(CONFIG_ZMK_SETTINGS_SAVE_DEBOUNCE).ticks) {
+        return true;
+    }
+#if IS_ENABLED(CONFIG_BT_SETTINGS_DELAYED_STORE)
+    if (delay.ticks == K_MSEC(CONFIG_BT_SETTINGS_DELAYED_STORE_MS).ticks) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+// Called for every k_work_reschedule, also from interrupts (key scan): keep
+// the common path to one compare.
+int __wrap_k_work_reschedule(struct k_work_delayable *dwork, k_timeout_t delay) {
+    if (is_save_delay(delay)) {
+        k_spinlock_key_t key = k_spin_lock(&saves_lock);
+        size_t i = 0;
+        while (i < delayed_saves_len && delayed_saves[i] != dwork) {
+            i++;
+        }
+        if (i == delayed_saves_len && i < MAX_DELAYED_SAVES) {
+            delayed_saves[delayed_saves_len++] = dwork;
+        }
+        k_spin_unlock(&saves_lock, key);
+    }
+    return __real_k_work_reschedule(dwork, delay);
+}
+
+// Run every pending delayed save now. Soft off runs on the system work queue,
+// where these items would run too, so waiting for them would never end: the
+// handler is called directly instead. Each handler is one settings write of
+// the current value. Nothing pending, nothing written.
+static void flush_delayed_saves(void) {
+    k_spinlock_key_t key = k_spin_lock(&saves_lock);
+    size_t len = delayed_saves_len;
+    k_spin_unlock(&saves_lock, key);
+
+    for (size_t i = 0; i < len; i++) {
+        struct k_work_delayable *dwork = delayed_saves[i];
+
+        if (!k_work_delayable_is_pending(dwork)) {
+            continue;
+        }
+        if (k_work_cancel_delayable(dwork) == 0) {
+            LOG_INF("Lock guard: saving pending settings before power off");
+            dwork->work.handler(&dwork->work);
+            continue;
+        }
+        // Already running on another thread, so it saves the current value
+        // itself. Give it a bounded time to finish.
+        for (int ms = 0; ms < FLUSH_WAIT_MS && k_work_delayable_busy_get(dwork) != 0; ms++) {
+            k_sleep(K_MSEC(1));
+        }
+    }
+}
 
 // Advertising requested by ZMK while guarding. The param is copied because ZMK
 // passes a compound literal; ad/sd point at ZMK's static data.
@@ -154,6 +230,7 @@ static void drive_columns(gpio_port_pins_t active) {
 static void keep_spi_up(void) { pm_device_state_lock(DEVICE_DT_GET(DT_BUS(DT_NODELABEL(shifter)))); }
 
 int __wrap_zmk_pm_soft_off(void) {
+    flush_delayed_saves();
     nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, LOCK_MAGIC);
     keep_spi_up();
     int err = __real_zmk_pm_soft_off();
@@ -264,7 +341,8 @@ int __wrap_raise_zmk_position_state_changed(struct zmk_position_state_changed ev
 
     uint64_t combo = key_mask(unlock_keys, ARRAY_SIZE(unlock_keys));
     if (combo != 0 && held == combo) {
-        k_work_reschedule(&unlock_work, K_MSEC(UNLOCK_HOLD_MS));
+        // Not through the wrap: the same delay as the GATT store, not a save.
+        __real_k_work_reschedule(&unlock_work, K_MSEC(UNLOCK_HOLD_MS));
     } else {
         k_work_cancel_delayable(&unlock_work);
     }
@@ -296,6 +374,7 @@ static int activity_state_listener(const zmk_event_t *eh) {
         return ZMK_EV_EVENT_BUBBLE;
     }
 
+    flush_delayed_saves();
     keep_spi_up();
     return ZMK_EV_EVENT_BUBBLE;
 }
