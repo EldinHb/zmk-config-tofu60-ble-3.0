@@ -4,6 +4,9 @@ zephyr_library()
 zephyr_library_include_directories(${CMAKE_SOURCE_DIR}/include)
 zephyr_library_sources(src/klink_indicator.c)
 
+# Default layer behavior (&df), see src/klink_default_layer.c
+zephyr_library_sources(src/klink_default_layer.c)
+
 # KBD Lock guard, see src/klink_lock_guard.c
 zephyr_library_sources(src/klink_lock_guard.c)
 zephyr_ld_options(

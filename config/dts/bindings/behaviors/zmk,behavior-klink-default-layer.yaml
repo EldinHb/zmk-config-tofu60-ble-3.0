@@ -1,0 +1,8 @@
+# Default layer that persists across sleep, KBD Lock and power cycles.
+# See config/boards/shields/klink_kbd/src/klink_default_layer.c.
+
+description: Default Layer (saved)
+
+compatible: "zmk,behavior-klink-default-layer"
+
+include: one_param.yaml

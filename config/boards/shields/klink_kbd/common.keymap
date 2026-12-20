@@ -35,6 +35,15 @@
         to: to_layer { display-name = "Layer To"; };
         tog: toggle_layer { display-name = "Layer Toggle"; };
 
+        // Base layer per OS (e.g. Windows/macOS) that survives sleep, KBD Lock
+        // and power cycles; see src/klink_default_layer.c. Bind `&df <layer>`
+        // in ZMK Studio, `&df 0` goes back to plain layer 0.
+        df: default_layer_saved {
+            compatible = "zmk,behavior-klink-default-layer";
+            #binding-cells = <1>;
+            display-name = "Layer Default (saved)";
+        };
+
         // mt default: hold preferred. Rename it.
         mt: mod_tap {
             compatible = "zmk,behavior-hold-tap";
