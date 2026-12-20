@@ -39,6 +39,9 @@
         // and power cycles; see src/klink_default_layer.c. Bind `&df <layer>`
         // in ZMK Studio, `&df 0` goes back to plain layer 0. The layer must be
         // listed above layer 0, and below the layers &mo should reach.
+        // Removing that layer in Studio, or moving it to or below layer 0,
+        // clears the selection at once, even if the change is then discarded:
+        // press &df again after a discard.
         df: default_layer_saved {
             compatible = "zmk,behavior-klink-default-layer";
             #binding-cells = <1>;

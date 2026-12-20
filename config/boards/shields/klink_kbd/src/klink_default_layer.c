@@ -28,7 +28,8 @@
  * - Studio's settings reset clears the saved layer and turns it off.
  * - After any Studio change (remove, move, ...) and at boot, a layer that no
  *   longer exists or is no longer listed above layer 0 is turned off and the
- *   saved value is set back to 0.
+ *   saved value is set back to 0. Studio changes count before Save, so a
+ *   removal that is later discarded still clears the selection.
  */
 
 #define DT_DRV_COMPAT zmk_behavior_klink_default_layer
@@ -37,6 +38,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <drivers/behavior.h>
 
 #include <zmk/behavior.h>
@@ -188,9 +190,9 @@ BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL, CONFIG_KERNEL_IN
 // Keep the default layer on. This runs synchronously inside the layer change
 // that turned it off, so the next key event in the same batch (several are
 // processed in one work item) already sees it on again. The turn-on raises a
-// nested event, hence the guard. Of the other listeners in this firmware, only
-// conditional layers listens, and it reads the current layer state rather
-// than the event, so the nesting doesn't confuse it.
+// nested event, hence the guard. This is the only zmk_layer_state_changed
+// listener in this firmware (see the linker map), so no other listener sees
+// the events out of order.
 static bool reasserting;
 
 static int layer_state_listener(const zmk_event_t *eh) {
@@ -211,20 +213,6 @@ static int layer_state_listener(const zmk_event_t *eh) {
 ZMK_LISTENER(klink_default_layer, layer_state_listener);
 ZMK_SUBSCRIPTION(klink_default_layer, zmk_layer_state_changed);
 
-// Drop a selection whose layer is gone or no longer listed above layer 0, also
-// from flash: ZMK reuses removed IDs, so the saved ID could later point at a
-// new layer.
-static void drop_if_unusable(void) {
-    if (is_base(default_layer)) {
-        return;
-    }
-    const char *reason = unusable_reason(default_layer);
-    if (reason != NULL) {
-        LOG_WRN("Default layer: layer %d %s, using layer 0", default_layer, reason);
-        select_layer(zmk_keymap_layer_default());
-    }
-}
-
 #if IS_ENABLED(CONFIG_SETTINGS)
 
 static void restore_work_cb(struct k_work *work) {
@@ -233,7 +221,8 @@ static void restore_work_cb(struct k_work *work) {
     if (!is_base(layer)) {
         const char *reason = unusable_reason(layer);
         if (reason != NULL) {
-            // Saved as 0 too, see drop_if_unusable.
+            // Saved as 0 too: ZMK reuses removed IDs, so the saved ID could
+            // later point at a new layer.
             LOG_WRN("Default layer: saved layer %d %s, using layer 0", layer, reason);
             layer = zmk_keymap_layer_default();
         }
@@ -283,15 +272,39 @@ SETTINGS_STATIC_HANDLER_DEFINE(klink_default_layer, SETTINGS_SUBTREE, NULL, df_s
 // Studio RPCs run on their own thread; layer state and flash are changed on
 // the system work queue like everywhere else in this file.
 
-static void validate_work_cb(struct k_work *work) { drop_if_unusable(); }
+// Layer ID + 1 of a selection to drop, 0 for none.
+static atomic_t drop_request;
 
-static K_WORK_DEFINE(validate_work, validate_work_cb);
+// Drop the selection, also from flash: ZMK reuses removed IDs, so the saved ID
+// could later point at a new layer. Done even if the ID is valid again by now
+// (removed, then reused by an added layer): it's no longer the chosen layer.
+static void drop_work_cb(struct k_work *work) {
+    atomic_val_t request = atomic_clear(&drop_request);
+
+    if (request != 0 && default_layer == (zmk_keymap_layer_id_t)(request - 1)) {
+        select_layer(zmk_keymap_layer_default());
+    }
+}
+
+static K_WORK_DEFINE(drop_work, drop_work_cb);
 
 // ZMK raises no event when Studio removes or moves a layer, but every keymap
-// change made through Studio raises an RPC notification. Check again after
-// each one.
+// change made through Studio raises an RPC notification, on the RPC thread
+// right after the change (before Save). Check at once on each one rather than
+// in the work item: queued work coalesces, so a quick remove and add could
+// otherwise look like nothing happened.
 static int studio_notification_listener(const zmk_event_t *eh) {
-    k_work_submit(&validate_work);
+    zmk_keymap_layer_id_t layer = default_layer;
+
+    if (is_base(layer)) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    const char *reason = unusable_reason(layer);
+    if (reason != NULL) {
+        LOG_WRN("Default layer: layer %d %s, using layer 0", layer, reason);
+        atomic_set(&drop_request, layer + 1);
+        k_work_submit(&drop_work);
+    }
     return ZMK_EV_EVENT_BUBBLE;
 }
 
