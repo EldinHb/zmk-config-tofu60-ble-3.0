@@ -14,12 +14,14 @@
  * cleared by a power-on reset. Switching the battery off and on always boots
  * the keyboard unlocked.
  *
- * With USB power present there is no guarding: a host is attached, so the
- * wake isn't a key pressed by accident in a bag. Without this, a lock with
- * the cable in left a keyboard that enumerates on USB but swallows every key
- * and doesn't advertise, and the marker survives everything but a full power
- * off (battery off and cable out), including the bootloader and reflashing.
- * Plugging in USB while guarding unlocks too.
+ * With USB power present there is no guarding: someone plugged the keyboard
+ * into something, so the wake isn't a key pressed by accident in a bag. Any
+ * USB power counts, a host as well as a charger, power bank or charge-only
+ * cable. Without this, a lock with the cable in left a keyboard that
+ * enumerates on USB but swallows every key and doesn't advertise, and the
+ * marker survives everything but a full power off (battery off and cable
+ * out), including the bootloader and reflashing. USB power arriving while
+ * guarding unlocks too, and is checked once more right before locking again.
  *
  * While guarding, Bluetooth advertising is held back, so no host can connect
  * before the unlock. ZMK's last advertising request is replayed on unlock.
@@ -57,7 +59,6 @@
 #include <zmk/matrix_transform.h>
 #include <zmk/physical_layouts.h>
 #include <zmk/pm.h>
-#include <zmk/usb.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -191,7 +192,24 @@ static uint64_t key_mask(const struct matrix_key *keys, size_t len) {
     return mask;
 }
 
+// Any USB power ends guarding, see the top of this file. Returns whether it did.
+static bool unlock_if_usb_power(void) {
+    if (!nrf_power_usbregstatus_vbusdet_get(NRF_POWER)) {
+        return false;
+    }
+    LOG_INF("Lock guard: USB power, unlocking");
+    nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, 0);
+    relock_pending = false;
+    unlock();
+    return true;
+}
+
 static void relock(void) {
+    // A cable plugged in just before the deadline: its USB event may not
+    // have been handled yet.
+    if (unlock_if_usb_power()) {
+        return;
+    }
     // The wake key is a level-triggered wake source: going off while it is
     // held would wake straight back up. Wait for its release instead.
     if (held & key_mask(&wake_key, 1)) {
@@ -280,8 +298,8 @@ int __wrap_raise_zmk_position_state_changed(struct zmk_position_state_changed ev
     return 0;
 }
 
-// Decide before any driver starts scanning keys. VBUS is read from the POWER
-// peripheral directly: ZMK's USB status isn't known this early.
+// Decide before any driver starts scanning keys. VBUS (any USB power) is read
+// from the POWER peripheral directly: ZMK's USB status isn't known this early.
 static int lock_guard_early_init(void) {
     guarding = (nrf_power_gpregret_get(NRF_POWER, LOCK_GPREGRET) == LOCK_MAGIC);
     if (guarding && nrf_power_usbregstatus_vbusdet_get(NRF_POWER)) {
@@ -305,8 +323,10 @@ static int activity_state_listener(const zmk_event_t *eh) {
         // Swallowed presses don't count as activity, so this happens 30 min
         // into guarding while keys are held. Lock rather than idle sleep: if
         // F is held it wakes straight back up, which is still recoverable.
-        LOG_INF("Lock guard: idle while guarding, locking again");
-        zmk_pm_soft_off();
+        if (!unlock_if_usb_power()) {
+            LOG_INF("Lock guard: idle while guarding, locking again");
+            zmk_pm_soft_off();
+        }
         return ZMK_EV_EVENT_BUBBLE;
     }
 
@@ -317,13 +337,11 @@ static int activity_state_listener(const zmk_event_t *eh) {
 ZMK_LISTENER(klink_lock_guard, activity_state_listener);
 ZMK_SUBSCRIPTION(klink_lock_guard, zmk_activity_state_changed);
 
-// USB plugged in while guarding: unlock, see the top of this file.
+// USB power (host, charger, power bank, charge-only cable) arriving while
+// guarding: unlock, see the top of this file.
 static int usb_conn_listener(const zmk_event_t *eh) {
-    if (guarding && zmk_usb_is_powered()) {
-        LOG_INF("Lock guard: USB power, unlocking");
-        nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, 0);
-        relock_pending = false;
-        unlock();
+    if (guarding) {
+        unlock_if_usb_power();
     }
     return ZMK_EV_EVENT_BUBBLE;
 }
