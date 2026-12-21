@@ -14,6 +14,13 @@
  * cleared by a power-on reset. Switching the battery off and on always boots
  * the keyboard unlocked.
  *
+ * With USB power present there is no guarding: a host is attached, so the
+ * wake isn't a key pressed by accident in a bag. Without this, a lock with
+ * the cable in left a keyboard that enumerates on USB but swallows every key
+ * and doesn't advertise, and the marker survives everything but a full power
+ * off (battery off and cable out), including the bootloader and reflashing.
+ * Plugging in USB while guarding unlocks too.
+ *
  * While guarding, Bluetooth advertising is held back, so no host can connect
  * before the unlock. ZMK's last advertising request is replayed on unlock.
  *
@@ -46,9 +53,11 @@
 #include <zmk/activity.h>
 #include <zmk/events/activity_state_changed.h>
 #include <zmk/events/position_state_changed.h>
+#include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/matrix_transform.h>
 #include <zmk/physical_layouts.h>
 #include <zmk/pm.h>
+#include <zmk/usb.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -271,9 +280,14 @@ int __wrap_raise_zmk_position_state_changed(struct zmk_position_state_changed ev
     return 0;
 }
 
-// Decide before any driver starts scanning keys.
+// Decide before any driver starts scanning keys. VBUS is read from the POWER
+// peripheral directly: ZMK's USB status isn't known this early.
 static int lock_guard_early_init(void) {
     guarding = (nrf_power_gpregret_get(NRF_POWER, LOCK_GPREGRET) == LOCK_MAGIC);
+    if (guarding && nrf_power_usbregstatus_vbusdet_get(NRF_POWER)) {
+        nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, 0);
+        guarding = false;
+    }
     return 0;
 }
 
@@ -302,6 +316,20 @@ static int activity_state_listener(const zmk_event_t *eh) {
 
 ZMK_LISTENER(klink_lock_guard, activity_state_listener);
 ZMK_SUBSCRIPTION(klink_lock_guard, zmk_activity_state_changed);
+
+// USB plugged in while guarding: unlock, see the top of this file.
+static int usb_conn_listener(const zmk_event_t *eh) {
+    if (guarding && zmk_usb_is_powered()) {
+        LOG_INF("Lock guard: USB power, unlocking");
+        nrf_power_gpregret_set(NRF_POWER, LOCK_GPREGRET, 0);
+        relock_pending = false;
+        unlock();
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(klink_lock_guard_usb, usb_conn_listener);
+ZMK_SUBSCRIPTION(klink_lock_guard_usb, zmk_usb_conn_state_changed);
 
 FUNC_NORETURN void __real_sys_poweroff(void);
 
