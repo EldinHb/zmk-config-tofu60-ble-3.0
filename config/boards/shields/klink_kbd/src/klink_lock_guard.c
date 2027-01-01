@@ -24,7 +24,7 @@
  * guarding unlocks too, and is checked once more right before locking again.
  *
  * While guarding, Bluetooth advertising is held back, so no host can connect
- * before the unlock. ZMK's last advertising request is replayed on unlock.
+ * before the unlock (see klink_adv.c).
  *
  * Before any System OFF, the key matrix columns are driven explicitly. The
  * columns sit behind a 595 shift register on SPI. ZMK suspends the SPI bus
@@ -37,14 +37,13 @@
  * stopped, and only then are the columns and the rows' wake sense set.
  *
  * All hooks are linker wraps (see CMakeLists.txt): ZMK raises no event before
- * soft off or advertising, and our event listeners run after the keymap's, too
- * late to swallow a key press.
+ * soft off, and our event listeners run after the keymap's, too late to swallow
+ * a key press.
  */
 
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/poweroff.h>
@@ -59,6 +58,8 @@
 #include <zmk/matrix_transform.h>
 #include <zmk/physical_layouts.h>
 #include <zmk/pm.h>
+
+#include "klink_adv.h"
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -85,56 +86,10 @@ static uint64_t swallowed;  // positions whose press was swallowed, until releas
 
 int __real_zmk_pm_soft_off(void);
 int __real_raise_zmk_position_state_changed(struct zmk_position_state_changed ev);
-int __real_bt_le_adv_start(const struct bt_le_adv_param *param, const struct bt_data *ad,
-                           size_t ad_len, const struct bt_data *sd, size_t sd_len);
-int __real_bt_le_adv_stop(void);
-
-// Advertising requested by ZMK while guarding. The param is copied because ZMK
-// passes a compound literal; ad/sd point at ZMK's static data.
-static K_MUTEX_DEFINE(adv_lock);
-static bool adv_pending;
-static struct bt_le_adv_param adv_param;
-static const struct bt_data *adv_ad, *adv_sd;
-static size_t adv_ad_len, adv_sd_len;
-
-int __wrap_bt_le_adv_start(const struct bt_le_adv_param *param, const struct bt_data *ad,
-                           size_t ad_len, const struct bt_data *sd, size_t sd_len) {
-    k_mutex_lock(&adv_lock, K_FOREVER);
-    if (guarding) {
-        adv_pending = true;
-        adv_param = *param;
-        adv_ad = ad;
-        adv_ad_len = ad_len;
-        adv_sd = sd;
-        adv_sd_len = sd_len;
-        k_mutex_unlock(&adv_lock);
-        LOG_DBG("Lock guard: holding back advertising");
-        return 0;
-    }
-    k_mutex_unlock(&adv_lock);
-    return __real_bt_le_adv_start(param, ad, ad_len, sd, sd_len);
-}
-
-int __wrap_bt_le_adv_stop(void) {
-    k_mutex_lock(&adv_lock, K_FOREVER);
-    adv_pending = false;
-    k_mutex_unlock(&adv_lock);
-    return __real_bt_le_adv_stop();
-}
 
 static void unlock(void) {
-    k_mutex_lock(&adv_lock, K_FOREVER);
     guarding = false;
-    bool start = adv_pending;
-    adv_pending = false;
-    k_mutex_unlock(&adv_lock);
-
-    if (start) {
-        int err = __real_bt_le_adv_start(&adv_param, adv_ad, adv_ad_len, adv_sd, adv_sd_len);
-        if (err < 0 && err != -EALREADY) {
-            LOG_ERR("Lock guard: failed to start advertising (%d)", err);
-        }
-    }
+    klink_adv_set_locked(false);
 }
 
 #define KSCAN_NODE DT_NODELABEL(kscan0)
@@ -392,6 +347,7 @@ FUNC_NORETURN void __wrap_sys_poweroff(void) {
 static int lock_guard_init(void) {
     if (guarding) {
         LOG_INF("Lock guard: woke from KBD Lock, waiting for unlock combination");
+        klink_adv_set_locked(true);
         k_work_schedule(&window_work, K_MSEC(UNLOCK_WINDOW_MS));
     }
     return 0;

@@ -18,6 +18,8 @@
 #include <zmk/split/bluetooth/peripheral.h>
 #include <zmk/usb.h>
 
+#include "klink_adv.h"
+
 #include <math.h>
 
 #define NUMLOCK_BIT BIT(0)
@@ -177,6 +179,11 @@ void led_process_thread(void) {
         static uint16_t led_timer_steps = 0;
         led_timer_steps++;
 
+        // Used over USB, so not searching for Bluetooth: don't show that it is.
+        if (klink_adv_held_for_usb()) {
+            indicator_state.connection = 0;
+        }
+
         if (indicator_state.connection > 0) {
             static uint8_t profile_color_bits[3]= {0b011, 0b110, 0b101};
             if (indicator_state.active_device >= 3) {
@@ -225,7 +232,8 @@ K_THREAD_DEFINE(led_process_tid, 1024, led_process_thread, NULL, NULL, NULL, K_L
 
 
 void klink_indicator_init_thread(void) {
-    indicator_state.connection = 1;
+    // Also sets flash_times: left at 0 it wraps to 255, which is 82 s of blinking.
+    ble_active_profile_update();
     indicator_state.battery = 111;
 }
 K_THREAD_DEFINE(klink_indicator_init_tid, 1024, klink_indicator_init_thread, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO,
