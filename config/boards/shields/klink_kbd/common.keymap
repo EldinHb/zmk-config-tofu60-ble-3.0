@@ -128,9 +128,11 @@
         
         #define SHOW_LED 0xAB //A5-AF Reserved
         ZMK_MACRO(FW_VER, bindings = <&kp LCTRL &kp LALT &kp LSHIFT &kp LGUI &kp RCTRL &kp RALT &kp RSHIFT &kp RGUI>;)
-        ZMK_MACRO(zmk_reserved_bt_clear_0, bindings = <&bt BT_SEL 0>, <&bt BT_CLR>, <&kp SHOW_LED>;)
-        ZMK_MACRO(zmk_reserved_bt_clear_1, bindings = <&bt BT_SEL 1>, <&bt BT_CLR>, <&kp SHOW_LED>;)
-        ZMK_MACRO(zmk_reserved_bt_clear_2, bindings = <&bt BT_SEL 2>, <&bt BT_CLR>, <&kp SHOW_LED>;)
+        // OUT_BLE first: with USB selected and connected there is no advertising
+        // (see src/klink_adv.c), so a cleared profile couldn't be paired.
+        ZMK_MACRO(zmk_reserved_bt_clear_0, bindings = <&out OUT_BLE>, <&bt BT_SEL 0>, <&bt BT_CLR>, <&kp SHOW_LED>;)
+        ZMK_MACRO(zmk_reserved_bt_clear_1, bindings = <&out OUT_BLE>, <&bt BT_SEL 1>, <&bt BT_CLR>, <&kp SHOW_LED>;)
+        ZMK_MACRO(zmk_reserved_bt_clear_2, bindings = <&out OUT_BLE>, <&bt BT_SEL 2>, <&bt BT_CLR>, <&kp SHOW_LED>;)
         ZMK_MACRO(zmk_reserved_bt_conn_0,  bindings = <&out OUT_BLE>, <&bt BT_SEL 0>, <&kp SHOW_LED>;)
         ZMK_MACRO(zmk_reserved_bt_conn_1,  bindings = <&out OUT_BLE>, <&bt BT_SEL 1>, <&kp SHOW_LED>;)
         ZMK_MACRO(zmk_reserved_bt_conn_2,  bindings = <&out OUT_BLE>, <&bt BT_SEL 2>, <&kp SHOW_LED>;)
